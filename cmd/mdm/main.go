@@ -5,10 +5,18 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
-	"github.com/rkj/zoho-mdm/internal/config"
-	"github.com/rkj/zoho-mdm/internal/mdm"
+	"github.com/bytecode-larper/zoho-mdm-cli/internal/config"
+	"github.com/bytecode-larper/zoho-mdm-cli/internal/mdm"
+)
+
+// Set via -ldflags at release time.
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
 )
 
 const usage = `mdm — authenticated ManageEngine MDM API client
@@ -17,30 +25,31 @@ Usage:
   mdm <method> <path> [flags]
   mdm get|post|put|patch|delete <path> [flags]
   mdm whoami
+  mdm config
+  mdm version
   mdm help
 
-Auth is loaded from creds.json or env (ZOHO_ACCESS_TOKEN, etc.).
-Token refresh is automatic when client_id + client_secret are set.
+Auth (first match wins for file path):
+  --creds PATH | MDM_CREDS_FILE | ./creds.json | ~/.config/mdm/creds.json
+  Env tokens: ZOHO_ACCESS_TOKEN, ZOHO_REFRESH_TOKEN, ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET
+  Creds files are forced to mode 0600; writes are atomic.
 
 Flags:
-  -d, --data <json|@file|->   Request body (JSON string, @file, or - for stdin)
+  -c, --creds <path>          Credentials JSON path
+  -d, --data <json|@file|->   Request body
   -q, --query <k=v>           Query param (repeatable)
-  -H, --header                Print response status/headers to stderr
-  -r, --raw                   Print body without JSON pretty-print
-  -h, --help                  Show help
+  -H, --header                Response status/headers on stderr
+  -r, --raw                   No JSON pretty-print
+  -h, --help                  Help
 
 Safety:
-  complete_wipe and corporate_wipe (device + bulk + knox) are blocked by default.
-  Override only if you mean it: MDM_ALLOW_DESTRUCTIVE=1
+  complete_wipe / corporate_wipe blocked unless MDM_ALLOW_DESTRUCTIVE=1
+  Absolute URLs only allowed to the configured MDM host (https)
 
 Examples:
-  mdm get /api/v1/mdm/devices
-  mdm get /api/v1/mdm/devices -q exclude_removed=true -q platform=Android
-  mdm get /api/v1/mdm/devices/123456
-  mdm post /api/v1/mdm/devices/123456/actions/lock -d '{"lock_message":"Return me"}'
-  mdm post /api/v1/mdm/devices/123456/actions/scan -d '{}'
-  mdm put  /api/v1/mdm/devices/123456 -d '{"name":"Phone-01"}'
-  mdm get  /api/v1/mdm/groups
+  mdm get /api/v1/mdm/devices -q exclude_removed=true
+  mdm post /api/v1/mdm/devices/ID/actions/lock -d '{"lock_message":"IT"}'
+  mdm config
 
 Docs: https://www.manageengine.com/mobile-device-management/api/introduction/index.html
 `
@@ -50,33 +59,48 @@ func main() {
 }
 
 func run(args []string) int {
-	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 {
 		fmt.Fprint(os.Stdout, usage)
 		return 0
 	}
 
-	method, path, data, query, printHeaders, raw, err := parseArgs(args)
+	switch args[0] {
+	case "help", "-h", "--help":
+		fmt.Fprint(os.Stdout, usage)
+		return 0
+	case "version", "--version", "-v":
+		fmt.Printf("mdm %s (commit %s, built %s)\n", version, commit, date)
+		return 0
+	}
+
+	method, path, data, query, credsPath, printHeaders, raw, err := parseArgs(args)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n\n%s", err, usage)
+		if err.Error() == "help" {
+			fmt.Fprint(os.Stdout, usage)
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
 	}
 
-	cfg, err := config.Load()
+	cfg, err := config.LoadWith(config.LoadOptions{CredsPath: credsPath})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		return 1
 	}
-	client := mdm.New(cfg)
 
-	if method == "WHOAMI" {
-		fmt.Printf("base_url\t%s\n", client.BaseURL())
-		fmt.Printf("creds\t%s\n", cfg.CredsPath)
-		tok := cfg.AccessToken
-		if len(tok) > 12 {
-			tok = tok[:8] + "…" + tok[len(tok)-4:]
-		}
-		fmt.Printf("access_token\t%s\n", tok)
-		fmt.Printf("refresh_configured\t%t\n", cfg.RefreshToken != "" && cfg.ClientID != "" && cfg.ClientSecret != "")
+	client, err := mdm.New(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "client error: %v\n", err)
+		return 1
+	}
+
+	switch method {
+	case "WHOAMI":
+		printWhoami(cfg, client)
+		return 0
+	case "CONFIG":
+		printConfig(cfg)
 		return 0
 	}
 
@@ -85,7 +109,7 @@ func run(args []string) int {
 		if strings.Contains(path, "?") {
 			sep = "&"
 		}
-		path = path + sep + strings.Join(query, "&")
+		path += sep + strings.Join(query, "&")
 	}
 
 	if err := mdm.CheckDestructive(method, path); err != nil {
@@ -123,24 +147,69 @@ func run(args []string) int {
 	return 0
 }
 
-func parseArgs(args []string) (method, path, data string, query []string, printHeaders, raw bool, err error) {
+func printWhoami(cfg *config.Config, client *mdm.Client) {
+	fmt.Printf("version\t%s\n", version)
+	fmt.Printf("base_url\t%s\n", client.BaseURL())
+	fmt.Printf("accounts_url\t%s\n", cfg.AccountsURL)
+	fmt.Printf("creds\t%s\n", cfg.CredsPath)
+	if st, err := os.Stat(cfg.CredsPath); err == nil {
+		fmt.Printf("creds_mode\t%04o\n", st.Mode().Perm())
+	} else {
+		fmt.Printf("creds_mode\t(missing)\n")
+	}
+	fmt.Printf("access_token\t%s\n", mdm.RedactToken(cfg.AccessToken))
+	fmt.Printf("refresh_configured\t%t\n", cfg.CanRefresh())
+}
+
+func printConfig(cfg *config.Config) {
+	def, _ := config.DefaultCredsPath()
+	fmt.Printf("creds_path\t%s\n", cfg.CredsPath)
+	fmt.Printf("default_creds_path\t%s\n", def)
+	fmt.Printf("base_url\t%s\n", cfg.BaseURL)
+	fmt.Printf("accounts_url\t%s\n", cfg.AccountsURL)
+	fmt.Printf("has_access_token\t%t\n", strings.TrimSpace(cfg.AccessToken) != "")
+	fmt.Printf("can_refresh\t%t\n", cfg.CanRefresh())
+	fmt.Printf("destructive_override\t%t\n", mdm.AllowDestructive())
+}
+
+func parseArgs(args []string) (method, path, data string, query []string, credsPath string, printHeaders, raw bool, err error) {
 	method = strings.ToUpper(args[0])
 	rest := args[1:]
 
 	switch method {
-	case "GET", "POST", "PUT", "PATCH", "DELETE", "WHOAMI":
+	case "GET", "POST", "PUT", "PATCH", "DELETE", "WHOAMI", "CONFIG":
 	default:
-		// allow: mdm /api/v1/... as shorthand for GET
 		if strings.HasPrefix(args[0], "/") || strings.HasPrefix(args[0], "http") {
 			method = "GET"
 			rest = args
 		} else {
-			return "", "", "", nil, false, false, fmt.Errorf("unknown method %q", args[0])
+			return "", "", "", nil, "", false, false, fmt.Errorf("unknown method %q", args[0])
 		}
 	}
 
-	if method == "WHOAMI" {
-		return method, "", "", nil, false, false, nil
+	if method == "WHOAMI" || method == "CONFIG" {
+		// still allow --creds before/after
+		for i := 0; i < len(rest); {
+			a := rest[i]
+			switch {
+			case a == "-c" || a == "--creds":
+				if i+1 >= len(rest) {
+					return "", "", "", nil, "", false, false, fmt.Errorf("%s requires a path", a)
+				}
+				credsPath = rest[i+1]
+				i += 2
+			case strings.HasPrefix(a, "--creds="):
+				credsPath = strings.TrimPrefix(a, "--creds=")
+				i++
+			case a == "-h" || a == "--help":
+				return "", "", "", nil, "", false, false, fmt.Errorf("help")
+			case strings.HasPrefix(a, "-"):
+				return "", "", "", nil, "", false, false, fmt.Errorf("unknown flag %q", a)
+			default:
+				return "", "", "", nil, "", false, false, fmt.Errorf("unexpected argument %q", a)
+			}
+		}
+		return method, "", "", nil, credsPath, false, false, nil
 	}
 
 	i := 0
@@ -148,16 +217,25 @@ func parseArgs(args []string) (method, path, data string, query []string, printH
 		a := rest[i]
 		switch {
 		case a == "-h" || a == "--help":
-			return "", "", "", nil, false, false, fmt.Errorf("help")
+			return "", "", "", nil, "", false, false, fmt.Errorf("help")
 		case a == "-H" || a == "--header":
 			printHeaders = true
 			i++
 		case a == "-r" || a == "--raw":
 			raw = true
 			i++
+		case a == "-c" || a == "--creds":
+			if i+1 >= len(rest) {
+				return "", "", "", nil, "", false, false, fmt.Errorf("%s requires a path", a)
+			}
+			credsPath = rest[i+1]
+			i += 2
+		case strings.HasPrefix(a, "--creds="):
+			credsPath = strings.TrimPrefix(a, "--creds=")
+			i++
 		case a == "-d" || a == "--data":
 			if i+1 >= len(rest) {
-				return "", "", "", nil, false, false, fmt.Errorf("%s requires a value", a)
+				return "", "", "", nil, "", false, false, fmt.Errorf("%s requires a value", a)
 			}
 			data = rest[i+1]
 			i += 2
@@ -166,47 +244,64 @@ func parseArgs(args []string) (method, path, data string, query []string, printH
 			i++
 		case a == "-q" || a == "--query":
 			if i+1 >= len(rest) {
-				return "", "", "", nil, false, false, fmt.Errorf("%s requires k=v", a)
+				return "", "", "", nil, "", false, false, fmt.Errorf("%s requires k=v", a)
 			}
-			query = append(query, rest[i+1])
+			q := rest[i+1]
+			if !strings.Contains(q, "=") {
+				return "", "", "", nil, "", false, false, fmt.Errorf("query must be k=v, got %q", q)
+			}
+			query = append(query, q)
 			i += 2
 		case strings.HasPrefix(a, "-q=") || strings.HasPrefix(a, "--query="):
-			query = append(query, a[strings.Index(a, "=")+1:])
+			q := a[strings.Index(a, "=")+1:]
+			if !strings.Contains(q, "=") {
+				return "", "", "", nil, "", false, false, fmt.Errorf("query must be k=v, got %q", q)
+			}
+			query = append(query, q)
 			i++
 		case strings.HasPrefix(a, "-"):
-			return "", "", "", nil, false, false, fmt.Errorf("unknown flag %q", a)
+			return "", "", "", nil, "", false, false, fmt.Errorf("unknown flag %q", a)
 		default:
 			if path == "" {
 				path = a
 				i++
 			} else {
-				return "", "", "", nil, false, false, fmt.Errorf("unexpected argument %q", a)
+				return "", "", "", nil, "", false, false, fmt.Errorf("unexpected argument %q", a)
 			}
 		}
 	}
 
 	if path == "" {
-		return "", "", "", nil, false, false, fmt.Errorf("path required")
+		return "", "", "", nil, "", false, false, fmt.Errorf("path required")
 	}
-	if method == "HELP" {
-		return "", "", "", nil, false, false, fmt.Errorf("help")
-	}
-	return method, path, data, query, printHeaders, raw, nil
+	return method, path, data, query, credsPath, printHeaders, raw, nil
 }
 
 func readData(data string) ([]byte, error) {
 	switch {
 	case data == "-":
-		return io.ReadAll(os.Stdin)
+		return io.ReadAll(io.LimitReader(os.Stdin, 8<<20))
 	case strings.HasPrefix(data, "@"):
-		return os.ReadFile(strings.TrimPrefix(data, "@"))
+		p := strings.TrimPrefix(data, "@")
+		if p == "" {
+			return nil, fmt.Errorf("empty @file path")
+		}
+		// Prevent accidental reads of huge files.
+		st, err := os.Stat(p)
+		if err != nil {
+			return nil, err
+		}
+		if st.Size() > 8<<20 {
+			return nil, fmt.Errorf("body file too large: %s", filepath.Base(p))
+		}
+		return os.ReadFile(p)
 	default:
 		return []byte(data), nil
 	}
 }
 
 func writeBody(body []byte, raw bool) {
-	if len(bytesTrim(body)) == 0 {
+	if len(strings.TrimSpace(string(body))) == 0 {
 		return
 	}
 	out := string(body)
@@ -217,8 +312,4 @@ func writeBody(body []byte, raw bool) {
 		out += "\n"
 	}
 	fmt.Fprint(os.Stdout, out)
-}
-
-func bytesTrim(b []byte) []byte {
-	return []byte(strings.TrimSpace(string(b)))
 }

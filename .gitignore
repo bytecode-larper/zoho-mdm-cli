@@ -20,4 +20,6 @@ vendor/
 # Secrets
 creds.json
 .env
+.env.*
 *.pem
+*.key

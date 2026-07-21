@@ -1,0 +1,7 @@
+{
+  "access_token": "1000.REPLACE_ME",
+  "refresh_token": "1000.REPLACE_ME",
+  "client_id": "1000.REPLACE_ME",
+  "client_secret": "REPLACE_ME",
+  "api_domain": "https://www.zohoapis.eu"
+}

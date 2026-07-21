@@ -1,18 +1,38 @@
-# Zoho MDM CLI
+# zoho-mdm-cli (`mdm`)
 
-Thin authenticated client for **ManageEngine Mobile Device Manager Plus** (Zoho MDM Cloud).
+Hardened authenticated CLI for **ManageEngine Mobile Device Manager Plus** (Zoho MDM Cloud).
 
-Handles OAuth tokens and base URL so an agent (or you) can call the full REST API directly from the [official docs](https://www.manageengine.com/mobile-device-management/api/introduction/index.html).
+Handles OAuth, secure creds storage, and host allowlisting so you (or an agent) can call the full REST API from the [official docs](https://www.manageengine.com/mobile-device-management/api/introduction/index.html).
 
-## Build
+## Install
+
+### Prebuilt binaries
+
+Every `v*` tag runs GoReleaser and attaches linux/macOS/windows binaries:
+
+**[Releases](https://github.com/bytecode-larper/zoho-mdm-cli/releases)** — grab `mdm_<version>_<os>_<arch>.tar.gz` (`.zip` on Windows).
+
+### From source
 
 ```bash
-go build -o mdm ./cmd/mdm
+go install github.com/bytecode-larper/zoho-mdm-cli/cmd/mdm@latest
+# or
+git clone https://github.com/bytecode-larper/zoho-mdm-cli
+cd zoho-mdm-cli && go build -o mdm ./cmd/mdm
 ```
 
-## Auth
+## Credentials
 
-Loads credentials from `creds.json` (or `MDM_CREDS_FILE`) / env:
+### Location (first match)
+
+1. `--creds PATH` / `-c`
+2. `MDM_CREDS_FILE`
+3. `./creds.json` if present (dev convenience)
+4. `~/.config/mdm/creds.json` (`$XDG_CONFIG_HOME/mdm/creds.json`)
+
+### Format
+
+See `creds.example.json`:
 
 ```json
 {
@@ -24,86 +44,61 @@ Loads credentials from `creds.json` (or `MDM_CREDS_FILE`) / env:
 }
 ```
 
-| Variable | Purpose |
-|----------|---------|
-| `ZOHO_ACCESS_TOKEN` | Access token |
-| `ZOHO_REFRESH_TOKEN` | Refresh token |
-| `ZOHO_CLIENT_ID` / `ZOHO_CLIENT_SECRET` | Required for auto-refresh |
-| `MDM_BASE_URL` | Override API root (default from `api_domain`) |
-| `MDM_CREDS_FILE` | Path to creds JSON |
+### Security guarantees
 
-`api_domain` `.eu` → `https://mdm.manageengine.eu` (and matching `accounts.zoho.eu` for refresh).
+| Control | Behavior |
+|---------|----------|
+| Git | `creds.json` is gitignored |
+| Permissions | File must not be group/world-readable; CLI `chmod 0600` on load |
+| Writes | Atomic temp+rename, mode `0600`, parent dir `0700` |
+| Transport | HTTPS only |
+| Host allowlist | Requests only to configured MDM origin; no token on redirects cross-origin |
+| Local targets | Loopback / private / link-local hosts rejected |
+| Logs | Tokens redacted in `whoami`; error bodies scrubbed if they look token-like |
+| Wipes | `complete_wipe` / `corporate_wipe` blocked unless `MDM_ALLOW_DESTRUCTIVE=1` |
 
-On 401, the client refreshes the access token (if client credentials are present) and retries once. Updated `access_token` is written back to `creds.json`.
+Recommended install:
+
+```bash
+mkdir -p ~/.config/mdm
+cp creds.example.json ~/.config/mdm/creds.json
+chmod 600 ~/.config/mdm/creds.json
+# edit tokens…
+```
+
+Env overrides (optional): `ZOHO_ACCESS_TOKEN`, `ZOHO_REFRESH_TOKEN`, `ZOHO_CLIENT_ID`, `ZOHO_CLIENT_SECRET`, `MDM_BASE_URL`.
 
 Scopes: `MDMOnDemand.MDMDeviceMgmt.ALL` `MDMOnDemand.MDMInventory.ALL`
+
+`api_domain` `.eu` → `https://mdm.manageengine.eu` + `https://accounts.zoho.eu`.
 
 ## Usage
 
 ```bash
-mdm <method> <path> [flags]
 mdm whoami
-```
+mdm config
 
-```bash
-# fleet
-mdm get /api/v1/mdm/devices
-mdm get /api/v1/mdm/devices -q exclude_removed=true -q platform=Android
+mdm get /api/v1/mdm/devices -q exclude_removed=true
 mdm get /api/v1/mdm/devices/DEVICE_ID
-mdm get /api/v1/mdm/devices/DEVICE_ID/summary
-
-# actions: scan | lock | corporate_wipe | complete_wipe | restart | ...
 mdm post /api/v1/mdm/devices/DEVICE_ID/actions/scan -d '{}'
 mdm post /api/v1/mdm/devices/DEVICE_ID/actions/lock -d '{"lock_message":"Contact IT"}'
 
-# location / apps / history
-mdm get /api/v1/mdm/devices/DEVICE_ID/locations_with_address
-mdm get /api/v1/mdm/devices/DEVICE_ID/apps
-mdm get /api/v1/mdm/devices/DEVICE_ID/commandhistory
-
-# groups
 mdm get /api/v1/mdm/groups
-mdm get /api/v1/mdm/groups/GROUP_ID/members
-mdm post /api/v1/mdm/groups/GROUP_ID/members -d '{"member_ids":[1,2,3]}'
-
-# body from file or stdin
-mdm put /api/v1/mdm/devices/DEVICE_ID -d @body.json
-echo '{"name":"Phone-01"}' | mdm put /api/v1/mdm/devices/DEVICE_ID -d -
+mdm -c ~/.config/mdm/creds.json get /api/v1/mdm/devices
 ```
 
-Flags: `-d/--data`, `-q/--query` (repeatable), `-H` (headers on stderr), `-r` (raw body).
+## Agent notes
 
-## Safety
-
-These mutating calls are **blocked by default** (never sent to the API):
-
-| Action | Why |
-|--------|-----|
-| `complete_wipe` | Factory reset / full data erase |
-| `corporate_wipe` | Corporate wipe / unenroll |
-
-Covers device actions, bulk `/api/v1/mdm/actions/...`, and knox variants.
-
-To allow them intentionally:
-
-```bash
-MDM_ALLOW_DESTRUCTIVE=1 mdm post /api/v1/mdm/devices/ID/actions/corporate_wipe -d '{}'
-```
-
-Lock, scan, locate, restart, etc. are not blocked.
-
-## Agent workflow
-
-1. Read API docs for the endpoint you need.
-2. Run `mdm <method> <path> …` — no token handling.
-3. Prefer `list_device_actions` style discovery via  
-   `mdm get /api/v1/mdm/devices/{id}/actions` before destructive calls.
+1. Prefer docs → `mdm <method> <path>`.
+2. Discover actions: `mdm get /api/v1/mdm/devices/{id}/actions`.
+3. Do not set `MDM_ALLOW_DESTRUCTIVE` unless explicitly required.
+4. Put long-lived secrets in `~/.config/mdm/creds.json` (0600), not the repo.
 
 ## Layout
 
 ```
-cmd/mdm/           CLI entrypoint
-internal/config/   creds + DC mapping
-internal/mdm/      HTTP client + token refresh
-creds.json         local secrets (gitignored)
+cmd/mdm/              CLI
+internal/config/      creds path, 0600, atomic write, DC mapping
+internal/mdm/         HTTP client, origin allowlist, wipe guard
+creds.example.json    template (no secrets)
 ```

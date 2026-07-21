@@ -45,14 +45,12 @@ func CheckDestructive(method, rawPath string) error {
 
 	for _, sub := range blockedPathSubstrings {
 		if strings.Contains(lower, sub) {
-			action := path.Base(p)
-			return blockedError(action, blockedActions[strings.ToLower(action)])
+			action := path.Base(strings.TrimSuffix(p, "/"))
+			reason := blockedActions[strings.ToLower(action)]
+			return blockedError(action, reason)
 		}
 	}
 
-	// /api/v1/mdm/devices/{id}/actions/{action}
-	// /api/v1/mdm/actions/{command}  (bulk)
-	// /api/v1/mdm/devices/{id}/knox_actions/{action}
 	if action, ok := extractActionName(lower); ok {
 		if reason, blocked := blockedActions[action]; blocked {
 			return blockedError(action, reason)
@@ -78,8 +76,6 @@ func extractActionName(lowerPath string) (string, bool) {
 		if rest == "" {
 			continue
 		}
-		// bulk: /api/v1/mdm/actions/{command} — single segment
-		// device: .../actions/{action} — single segment
 		seg := strings.Split(rest, "/")[0]
 		if seg != "" {
 			return seg, true
